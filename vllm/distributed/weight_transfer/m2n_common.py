@@ -33,11 +33,6 @@ MAX_TENSOR_DIMS = 3
 
 MESH_NDIMS = 2
 
-# Destination mesh convention. Keeping these roles named avoids scattering
-# positional axis assumptions through the worker-side planner.
-DESTINATION_REPLICA_AXIS = 0
-DESTINATION_SHARD_AXIS = 1
-
 # Conservative capacities accepted by the supported nccl_m2n algorithms. They
 # are not exposed by its Python API yet; remove these mirrors once nccl_m2n
 # provides communication-free plan validation.
@@ -45,7 +40,7 @@ MAX_SOURCE_SHARDS = 16
 MAX_DEST_SHARDS = 64
 
 # Increment when the JSON init payload changes incompatibly.
-M2N_WIRE_SCHEMA_VERSION = 2
+M2N_WIRE_SCHEMA_VERSION = 3
 
 SUPPORTED_DTYPES: frozenset[torch.dtype] = frozenset(
     dtype
@@ -360,16 +355,15 @@ def check_plan_limits(
 
 def validate_transfer_plan(
     metas: Sequence["M2NParamMeta"],
-    dst_mesh: M2NMesh,
-    dst_placements: Sequence[Placements | None],
+    destinations: Sequence[M2NLayout | None],
 ) -> None:
-    """Validate the complete ordered source-to-destination transfer plan."""
-    if len(dst_placements) != len(metas):
+    """Validate every source and agreed destination before the first reshard."""
+    if len(destinations) != len(metas):
         raise ValueError(
-            f"destination plan has {len(dst_placements)} parameters, expected "
+            f"destination plan has {len(destinations)} parameters, expected "
             f"{len(metas)}"
         )
-    for meta, placement in zip(metas, dst_placements):
+    for meta, destination in zip(metas, destinations):
         check_transferable(meta.name, meta.dtype, meta.shape)
         src = resolve_layout(
             meta.source_layout.mesh,
@@ -377,9 +371,11 @@ def validate_transfer_plan(
             f"parameter '{meta.name}' source placements",
         )
         validate_layout(*src, meta.shape, f"parameter '{meta.name}' source layout")
+        if destination is None:  # no worker needs this name
+            continue
         dst = resolve_layout(
-            dst_mesh,
-            placement,
+            destination.mesh,
+            destination.placements,
             f"parameter '{meta.name}' destination placements",
         )
         validate_layout(*dst, meta.shape, f"parameter '{meta.name}' destination layout")
@@ -518,23 +514,24 @@ def source_plan_digest(params: Sequence[M2NWireParam]) -> str:
 
 def complete_plan_digest(
     source_digest: str,
-    dst_mesh: M2NMesh,
-    dst_placements: Sequence[Placements | None],
+    destinations: Sequence[M2NLayout | None],
 ) -> str:
-    """Return a digest of the agreed source and destination plan."""
+    """Bind every parameter's destination mesh, placement and skip decision."""
     if not isinstance(source_digest, str) or not source_digest:
         raise ValueError("source digest must be a non-empty string")
     payload = json.dumps(
         {
             "schema_version": M2N_WIRE_SCHEMA_VERSION,
             "source_digest": source_digest,
-            "destination_mesh": {
-                "dims": list(dst_mesh.dims),
-                "start_rank": dst_mesh.start_rank,
-            },
-            "destination_placements": [
-                None if placement is None else list(placement)
-                for placement in dst_placements
+            "destinations": [
+                None
+                if dst is None
+                else {
+                    "dims": dst.mesh.dims,
+                    "start_rank": dst.mesh.start_rank,
+                    "placements": dst.placements,
+                }
+                for dst in destinations
             ],
         },
         sort_keys=True,
@@ -629,8 +626,7 @@ def check_source_plan_agreement(
 def check_complete_plan_agreement(
     group: "StatelessProcessGroup",
     source_digest: str,
-    dst_mesh: M2NMesh,
-    dst_placements: Sequence[Placements | None],
+    destinations: Sequence[M2NLayout | None],
     local_error: str | None = None,
 ) -> str:
     """Require every rank to accept the same complete transfer plan."""
@@ -638,7 +634,7 @@ def check_complete_plan_agreement(
     digest: str | None = None
     if prepared_error is None:
         try:
-            digest = complete_plan_digest(source_digest, dst_mesh, dst_placements)
+            digest = complete_plan_digest(source_digest, destinations)
         except Exception as exc:
             prepared_error = f"{type(exc).__name__}: {exc}"
     elif not isinstance(prepared_error, str) or not prepared_error:
@@ -810,50 +806,129 @@ def to_placements(m2n: Any, placements: Placements) -> list[Any]:
     ]
 
 
-def publish_destination_placements(
-    comm: Any,
-    device: torch.device,
-    stream: torch.cuda.Stream,
-    first_worker_rank: int,
-    placements: "Sequence[Placements | None] | None",
-    num_parameters: int,
-) -> list[Placements | None]:
-    """Share the worker-side destination plan with every rank in the group.
+def candidate_layouts(
+    meta: M2NParamMeta,
+    workers: M2NMesh,
+    mesh_dims: tuple[int, int] | None = None,
+) -> list[M2NLayout]:
+    """Enumerate supported layouts deterministically, most shards first."""
+    candidates: list[tuple[int, M2NLayout]] = []
+    for rows in range(1, workers.size + 1):
+        if workers.size % rows:
+            continue
+        dims = (rows, workers.size // rows)
+        if mesh_dims is not None and dims != mesh_dims:
+            continue
+        mesh = M2NMesh(dims, workers.start_rank)
+        for dim, extent in enumerate(meta.shape):
+            for axis, count in enumerate(dims):
+                if count > 1 and extent % count == 0:
+                    placement = [REPLICATE, REPLICATE]
+                    placement[axis] = dim
+                    candidates.append(
+                        (count, M2NLayout(mesh, cast(Placements, tuple(placement))))
+                    )
+    candidates.sort(key=lambda item: -item[0])
+    layouts = [layout for _, layout in candidates]
+    layouts.append(M2NLayout(workers, REPLICATED))
+    accepted: list[M2NLayout] = []
+    for layout in layouts:
+        try:
+            validate_transfer_plan([meta], [layout])
+        except ValueError:
+            continue
+        accepted.append(layout)
+    return accepted
 
-    The trainer must issue each reshard with the same destination the workers
-    use, but once destinations are per-parameter they depend on the inference
-    model, which only the workers can see. The first worker publishes them here,
-    over the shared NCCL communicator; trainer ranks pass `None` and receive
-    them, and the other workers pass their own so a disagreement is caught
-    rather than deadlocking later.
 
-    Only placements travel: the destination *mesh* is still derived from the
-    rank split, identically on both sides. The plan is published on the data
-    plane before any M2N reshard collective.
-    """
-    replicated_sentinel = REPLICATE - 1
-    encoded = torch.full(
-        (num_parameters, MESH_NDIMS),
-        replicated_sentinel,
-        dtype=torch.int8,
-        device=device,
+def layout_box(
+    layout: M2NLayout, shape: Sequence[int], worker: int
+) -> tuple[tuple[int, int], ...]:
+    """The checkpoint box received by a worker, indexed within the worker set."""
+    box = [(0, extent) for extent in shape]
+    if layout.placements is not None:
+        for axis, dim in enumerate(layout.placements):
+            if dim != REPLICATE:
+                count = layout.mesh.dims[axis]
+                coordinate = (
+                    worker // layout.mesh.dims[1],
+                    worker % layout.mesh.dims[1],
+                )
+                width = shape[dim] // count
+                box[dim] = (coordinate[axis] * width, (coordinate[axis] + 1) * width)
+    return tuple(box)
+
+
+def agree_destination_layouts(
+    group: "StatelessProcessGroup",
+    metas: Sequence[M2NParamMeta],
+    workers: M2NMesh,
+    mesh_dims: tuple[int, int] | None,
+    masks: Sequence[int] | None = None,
+    local_error: str | None = None,
+) -> list[M2NLayout | None]:
+    """Intersect worker capabilities; trainers join without inspecting the model."""
+    candidates = [candidate_layouts(meta, workers, mesh_dims) for meta in metas]
+    gathered = group.all_gather_obj(
+        {
+            "phase": "destination",
+            "mesh_dims": mesh_dims,
+            "masks": masks,
+            "error": local_error,
+        }
     )
-    if comm.rank == first_worker_rank:
-        if placements is None or len(placements) != num_parameters:
-            raise ValueError(
-                f"publishing rank needs {num_parameters} destination placements"
+    errors = []
+    worker_masks = []
+    if len(gathered) != group.world_size:
+        errors.append("destination agreement has the wrong participant count")
+    for rank, item in enumerate(gathered):
+        if (
+            not isinstance(item, Mapping)
+            or set(item) != {"phase", "mesh_dims", "masks", "error"}
+            or item["phase"] != "destination"
+        ):
+            errors.append(f"rank {rank}: invalid destination envelope")
+            continue
+        if item["error"] is not None:
+            errors.append(f"rank {rank}: {item['error']}")
+            continue
+        if item["mesh_dims"] != mesh_dims:
+            errors.append(f"rank {rank}: destination mesh constraint disagrees")
+        bits = item["masks"]
+        if rank < workers.start_rank:
+            if bits is not None:
+                errors.append(f"rank {rank}: trainer supplied destination masks")
+        elif (
+            not isinstance(bits, (list, tuple))
+            or len(bits) != len(metas)
+            or any(
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                or not 0 <= value < (1 << (len(options) + 1))
+                for value, options in zip(bits, candidates)
             )
-        rows = [
-            [replicated_sentinel] * MESH_NDIMS if placement is REPLICATED else placement
-            for placement in placements
-        ]
-        if rows:
-            encoded.copy_(torch.tensor(rows, dtype=torch.int8, device=device))
-
-    comm.broadcast(encoded, encoded, root=first_worker_rank, stream=stream)
-    return [
-        REPLICATED
-        if all(code == replicated_sentinel for code in row)
-        else cast(Placements, tuple(row))
-        for row in encoded.tolist()
-    ]
+        ):
+            errors.append(f"rank {rank}: invalid destination masks")
+        else:
+            worker_masks.append(bits)
+    if len(worker_masks) != workers.size and not errors:
+        errors.append("destination agreement does not cover every worker")
+    if errors:
+        raise RuntimeError(
+            "nccl_m2n destination agreement rejected: " + "; ".join(errors)
+        )
+    chosen: list[M2NLayout | None] = []
+    for index, (meta, options) in enumerate(zip(metas, candidates)):
+        common = (1 << (len(options) + 1)) - 1
+        for bits in worker_masks:
+            common &= bits[index]
+        if common & (1 << len(options)):
+            chosen.append(None)
+        elif common:
+            chosen.append(options[(common & -common).bit_length() - 1])
+        else:
+            raise RuntimeError(
+                f"nccl_m2n: no destination layout of '{meta.name}' fits every "
+                "worker within the M2N limits"
+            )
+    return chosen

@@ -115,9 +115,7 @@ class FSDPTrainWorker:
                 nccl_unique_id_b64=nccl_unique_id_b64,
                 world_size=world_size,
                 num_trainer_ranks=FSDP_WORLD_SIZE,
-                # One DP group of TP=2 workers; declared so both sides
-                # describe the destination the same way.
-                dst_mesh_dims=(num_workers // INFERENCE_TP_SIZE, INFERENCE_TP_SIZE),
+                # The shared plan selects a destination mesh per parameter.
                 rank=self.rank,  # FSDP rank; sender is 0
             ),
             client=RayVLLMWeightSyncClient(llm_handle),
